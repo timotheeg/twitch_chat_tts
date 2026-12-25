@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { ChatClient } from '@twurple/chat';
-import speak from './voiceover.js';
+import { createVoiceover } from './voiceover.js';
 
 function isSpam(msg) {
   if (/bigfollows\s*\.\s*com/i.test(msg)) return true;
@@ -33,6 +33,8 @@ async function twitch() {
   if (!Array.isArray(channels) || channels.length === 0) {
     throw new Error('config.json must define a non-empty twitch.channels array.');
   }
+
+  const speak = createVoiceover(config);
 
   console.log('TWITCH: connecting anonymously to', channels);
 

@@ -1,261 +1,323 @@
 import { writeFile, unlink } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
 import TTS from '@google-cloud/text-to-speech';
-import _ from 'lodash';
-import config from './config.json' with { type: "json" };
-import playSound from 'play-sound';
-import { promisify } from 'util';
 
-const ttsClient = new TTS.TextToSpeechClient();
-const URL_RE = /\bhttps?:\/\/[^\s]+\b/g;
-const player = playSound({});
-const playAsync = promisify(player.play);
+const URL_RE = /\bhttps?:\/\/\S+/g;
+const DEFAULT_MAX_MESSAGE_LENGTH = 300;
+const DEFAULT_MAX_QUEUE_SIZE = 20;
+const DEFAULT_IGNORED_USERS = [
+  'classictetrisbot',
+  'nightbot',
+  'streamelements',
+  'moobot',
+  'fossabot',
+  'streamlabs',
+];
 
-const
-	VOICES = {
-		osx: new Set([
-			'Alex',
-			'Fred',
-			'Moira',
-			'Samantha',
-			'Tessa',
-			'Veena',
-			'Victoria',
-			'Karen',
-			'Daniel',
-		]),
-		google: new Set([
-			'en-AU-Wavenet-A',
-			'en-AU-Wavenet-B',
-			'en-AU-Wavenet-C',
-			'en-AU-Wavenet-D',
+export const DEFAULT_VOICES = {
+  osx: [
+    'Alex',
+    'Fred',
+    'Moira',
+    'Samantha',
+    'Tessa',
+    'Veena',
+    'Victoria',
+    'Karen',
+    'Daniel',
+  ],
+  google: [
+    'en-AU-Neural2-A',
+    'en-AU-Neural2-B',
+    'en-AU-Neural2-C',
+    'en-AU-Neural2-D',
 
-			'en-GB-Wavenet-A',
-			'en-GB-Wavenet-B',
-			'en-GB-Wavenet-C',
-			'en-GB-Wavenet-D',
-			'en-GB-Wavenet-F',
+    'en-GB-Neural2-A',
+    'en-GB-Neural2-B',
+    'en-GB-Neural2-C',
+    'en-GB-Neural2-D',
+    'en-GB-Neural2-F',
 
-			'en-IN-Wavenet-A',
-			'en-IN-Wavenet-B',
-			'en-IN-Wavenet-C',
-			'en-IN-Wavenet-D',
+    'en-IN-Neural2-A',
+    'en-IN-Neural2-B',
+    'en-IN-Neural2-C',
+    'en-IN-Neural2-D',
 
-			'en-US-Wavenet-A',
-			'en-US-Wavenet-B',
-			'en-US-Wavenet-C',
-			'en-US-Wavenet-D',
-			'en-US-Wavenet-E',
-			'en-US-Wavenet-F',
-			'en-US-Wavenet-G',
-			'en-US-Wavenet-H',
-			'en-US-Wavenet-I',
-			'en-US-Wavenet-J',
-		]),
-	},
+    'en-US-Neural2-A',
+    'en-US-Neural2-C',
+    'en-US-Neural2-D',
+    'en-US-Neural2-E',
+    'en-US-Neural2-F',
+    'en-US-Neural2-H',
+    'en-US-Neural2-I',
+    'en-US-Neural2-J',
+  ],
+};
 
-	ordered_voices = {
-		osx:    [],
-		google: [],
-	},
-
-	say_queue  = [],
-
-	voice_map   = new Map()
-;
-
-let
-	voice_index   = -1,
-	message_index = -1,
-	saying        = false
-;
-
-
-// in line initialization - no bootsrapping, no Dependency injection
-// set the ordered voices to place the mapped voices last
-for (const [provider, maps] of Object.entries(config.chat_voice.twitch_mappings)) {
-	for (const [username, voice] of Object.entries(maps)) {
-		ordered_voices[provider].push(voice);
-		VOICES[provider].delete(voice);
-	}
-
-	ordered_voices[provider].unshift(..._.shuffle([...VOICES[provider]]));
+function shuffle(items) {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
 }
-
-for (const [username, voice] of Object.entries(config.chat_voice.twitch_mappings[config.chat_voice.provider])) {
-	voice_map.set(username, voice);
-}
-
 
 function log(...args) {
-	console.log('voice', ...args);
+  console.log('voice', ...args);
 }
 
-function MakeQueryablePromise(promise) {
-    // Don't create a wrapper for promises that can already be queried.
-    if (promise.isResolved) return promise;
-    
-    var isResolved = false;
-    var isRejected = false;
+function runCommand(cmd, args, { logStderr = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
 
-    // Observe the promise, saving the fulfillment in a closure scope.
-    var result = promise.then(
-       (v) => { isResolved = true; return v; }, 
-       (e) => { isRejected = true; throw e; }
-	);
+    child.stderr.on('data', chunk => {
+      const text = chunk.toString();
+      stderr += text;
+      if (logStderr && text.trim()) {
+        console.error(text.trim());
+      }
+    });
 
-    result.isPending = () => !isResolved && !isRejected;
-    result.isFulfilled = () => isResolved || isRejected;
-    result.isResolved = () => isResolved;
-    result.isRejected = () => isRejected;
-
-    return result;
-}
-
-function getVoice(username) {
-	let introduced = true;
-
-	if (!voice_map.has(username)) {
-		introduced = false;
-
-		let voice = config.chat_voice.twitch_mappings[config.chat_voice.provider][username];
-
-		if (!voice) {
-			const voices = ordered_voices[config.chat_voice.provider];
-
-			voice_index = (voice_index + 1) % voices.length;
-			voice = voices[voice_index];
-		}
-
-		voice_map.set(username, voice);
-	}
-
-	return [introduced, voice_map.get(username)];
-}
-
-function _sayNextMessageOSX(from_previous_message_complete) {
-  if (!from_previous_message_complete && saying) return;
-
-  if (!say_queue.length) {
-    saying = false;
-    return;
-  }
-
-  saying = true;
-
-  const chatter = say_queue.shift();
-  const [_, voice] = getVoice(chatter.username);
-
-  // Using spawn to have guaranteed arg safety (no command injection)
-  // see: https://www.owasp.org/index.php/Command_Injection
-  // doc: https://nodejs.org/api/child_process.html#child_process_asynchronous_process_creation
-  const say = spawn('say', [
-    '-v',
-    voice,
-    chatter.message
-  ]);
-
-  say.stderr.on('error', console.error);
-
-  say.on('close', (code) => {
-    console.log(`[${chatter.username}] said [${chatter.message}] with exit code [${code}]`);
-    setTimeout(_sayNextMessageOSX, 1500, true); // force 1.5s pause between messages
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code === 0) {
+        resolve();
+      } else {
+        const detail = stderr.trim();
+        reject(
+          new Error(
+            `${cmd} exited with code ${code}${detail ? `: ${detail}` : ''}`
+          )
+        );
+      }
+    });
   });
 }
 
-function _sayNextMessageGoogle() {
-	log('_sayNextMessageGoogle', { saying });
-
-	if (saying) return;
-
-	if (!say_queue.length) {
-		log('_sayNextMessageGoogle queue is empty');
-		return;
-	}
-
-	log('_sayNextMessageGoogle', {
-		fulfilled: say_queue[0].isFulfilled(),
-		rejected: say_queue[0].isRejected(),
-		pending: say_queue[0].isPending()
-	});
-
-	// say_queue[0] cannot be rejected because the promise chain is always caught
-	if (!say_queue[0].isFulfilled()) return;
-
-	// message is ready to be said, let's go!
-	saying = true;
-
-	const promise = say_queue.shift();
-
-	let path;
-
-	promise
-		.then(filename => {
-			log('_sayNextMessageGoogle', 'preparing to say', filename);
-
-			path = filename;
-			return playAsync.call(player, filename)
-		})
-		.catch(console.error)
-		.then(() => unlink(path))
-		.catch(console.error)
-		.then(() => new Promise(resolve => setTimeout(resolve, 1500)))
-		.then(() => { saying = false })
-		.then(_sayNextMessageGoogle);
+function defaultPlayFile(filename, customPlayer) {
+  if (customPlayer) {
+    return runCommand(customPlayer, [filename]);
+  }
+  if (process.platform === 'darwin') {
+    return runCommand('afplay', [filename]);
+  }
+  return runCommand('ffplay', [
+    '-nodisp',
+    '-autoexit',
+    '-loglevel',
+    'error',
+    filename,
+  ]);
 }
 
-const spoken = {};
-
-function say_google(chatter) {
-	const
-		[_, voice] = getVoice(chatter.username),
-		filename = `message.${++message_index}.opus`,
-
-		request = {
-			input: { text: chatter.message },
-			voice: {
-				languageCode: voice.split('-').slice(0, 2).join('-'),
-				name: voice
-			},
-			audioConfig: {audioEncoding: 'OGG_OPUS'},
-		};
-
-	log('synthesizeSpeech', filename, request);
-
-	// Wrap with a bluebird Promise to have introspectionn later on
-	const
-		promise = MakeQueryablePromise(
-			new Promise((resolve, reject) => ttsClient.synthesizeSpeech(request).then(resolve, reject))
-				.then(([response]) => {
-					log('synthesizeSpeech response', filename);
-					return writeFile(filename, response.audioContent, 'binary');
-				})
-				.then(() => filename)
-				.catch(console.error)
-		)
-
-	say_queue.push(promise);
-
-	promise.then(_sayNextMessageGoogle);
+function defaultSayOSX(voice, text) {
+  return runCommand('say', ['-v', voice, text], { logStderr: true });
 }
 
-function say_osx(chatter) {
-  say_queue.push(chatter);
-  _sayNextMessageOSX();
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-const say = config.chat_voice.provider === 'osx' ? say_osx : say_google;
+export function createVoiceover(
+  config = {},
+  {
+    ttsClient,
+    playFile = defaultPlayFile,
+    sayOSX = defaultSayOSX,
+    pauseMs = 1500,
+    tmpDir = os.tmpdir(),
+  } = {}
+) {
+  const voiceConfig = config.chat_voice || {};
+  const provider = voiceConfig.provider === 'osx' ? 'osx' : 'google';
+  const customPlayer = voiceConfig.player || null;
+  const maxMessageLength =
+    voiceConfig.max_message_length ?? DEFAULT_MAX_MESSAGE_LENGTH;
+  const maxQueueSize = voiceConfig.max_queue_size ?? DEFAULT_MAX_QUEUE_SIZE;
 
-export default function(chatter) {
-	if (!chatter || !chatter.username) return;
+  const ignoredUsers = new Set(DEFAULT_IGNORED_USERS);
+  for (const user of voiceConfig.ignored_users || []) {
+    if (user) ignoredUsers.add(user.toLowerCase());
+  }
 
-	if (chatter.username == "classictetrisbot") return;
+  const client =
+    provider === 'google'
+      ? ttsClient || new TTS.TextToSpeechClient()
+      : null;
 
-	const [introduced] = getVoice(chatter.username);
+  const mappings = voiceConfig.twitch_mappings || {};
+  const providerMappings = new Map();
+  const voiceMap = new Map();
 
-	if (!introduced) {
-		say({ ...chatter, message: `${chatter.display_name} is now chatting with this voice.` });
-	}
+  for (const [username, voice] of Object.entries(mappings[provider] || {})) {
+    const key = username.toLowerCase();
+    providerMappings.set(key, voice);
+    voiceMap.set(key, voice);
+  }
 
-	say({ ...chatter, message: chatter.message.replace(URL_RE, 'a link') });
-};
+  const baseVoices =
+    provider === 'google' &&
+    Array.isArray(voiceConfig.google_voices) &&
+    voiceConfig.google_voices.length > 0
+      ? voiceConfig.google_voices
+      : DEFAULT_VOICES[provider];
+
+  const mappedVoiceSet = new Set(providerMappings.values());
+  const unmappedVoices = baseVoices.filter(v => !mappedVoiceSet.has(v));
+  // Place explicitly mapped voices last so random chatters avoid taking them early
+  const orderedVoices = [...shuffle(unmappedVoices), ...mappedVoiceSet];
+
+  const sayQueue = [];
+  let voiceIndex = -1;
+  let messageIndex = 0;
+  let draining = false;
+
+  function getVoice(username) {
+    const key = username.toLowerCase();
+    let introduced = true;
+
+    if (!voiceMap.has(key)) {
+      introduced = false;
+      let voice = providerMappings.get(key);
+      if (!voice) {
+        voiceIndex = (voiceIndex + 1) % orderedVoices.length;
+        voice = orderedVoices[voiceIndex];
+      }
+      voiceMap.set(key, voice);
+    }
+
+    return [introduced, voiceMap.get(key)];
+  }
+
+  async function drainOSXQueue() {
+    if (draining) return;
+    draining = true;
+
+    try {
+      while (sayQueue.length > 0) {
+        const entry = sayQueue.shift();
+        try {
+          await sayOSX(entry.voice, entry.message);
+          console.log(`[${entry.username}] said [${entry.message}]`);
+        } catch (err) {
+          console.error('OSX say failed:', err?.message || err);
+        }
+        if (pauseMs > 0) {
+          await sleep(pauseMs);
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  }
+
+  async function drainGoogleQueue() {
+    if (draining) return;
+    draining = true;
+
+    try {
+      while (sayQueue.length > 0) {
+        const synthPromise = sayQueue.shift();
+        const filepath = await synthPromise;
+
+        if (!filepath) continue;
+
+        try {
+          log('playing', filepath);
+          await playFile(filepath, customPlayer);
+        } catch (err) {
+          console.error('Audio playback failed:', err?.message || err);
+        } finally {
+          await unlink(filepath).catch(() => {});
+        }
+
+        if (pauseMs > 0) {
+          await sleep(pauseMs);
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  }
+
+  function sayGoogle(chatter, voice) {
+    const filepath = path.join(
+      tmpDir,
+      `twitch-tts-${process.pid}-${++messageIndex}.mp3`
+    );
+    const request = {
+      input: { text: chatter.message },
+      voice: {
+        languageCode: voice.split('-').slice(0, 2).join('-'),
+        name: voice,
+      },
+      audioConfig: { audioEncoding: 'MP3' },
+    };
+
+    log('synthesizeSpeech', filepath, request);
+
+    const synthPromise = client
+      .synthesizeSpeech(request)
+      .then(async ([response]) => {
+        await writeFile(filepath, response.audioContent, 'binary');
+        return filepath;
+      })
+      .catch(err => {
+        console.error('TTS synthesis failed:', err?.message || err);
+        return null;
+      });
+
+    sayQueue.push(synthPromise);
+    drainGoogleQueue();
+  }
+
+  function sayOSXQueued(chatter, voice) {
+    sayQueue.push({
+      username: chatter.username,
+      voice,
+      message: chatter.message,
+    });
+    drainOSXQueue();
+  }
+
+  const enqueue = provider === 'osx' ? sayOSXQueued : sayGoogle;
+
+  return function speak(chatter) {
+    if (!chatter || !chatter.username) return;
+
+    const username = chatter.username.toLowerCase();
+    if (ignoredUsers.has(username)) return;
+
+    const rawMessage = (chatter.message || '').trim();
+    if (!rawMessage || rawMessage.startsWith('!')) return;
+
+    if (sayQueue.length >= maxQueueSize) {
+      log(`queue full (${maxQueueSize}), dropping message from ${chatter.username}`);
+      return;
+    }
+
+    const cleaned = rawMessage
+      .replace(URL_RE, 'a link')
+      .slice(0, maxMessageLength);
+
+    const [introduced, voice] = getVoice(chatter.username);
+
+    if (!introduced && sayQueue.length < maxQueueSize) {
+      enqueue(
+        {
+          ...chatter,
+          message: `${chatter.display_name || chatter.username} is now chatting with this voice.`,
+        },
+        voice
+      );
+    }
+
+    if (sayQueue.length < maxQueueSize) {
+      enqueue({ ...chatter, message: cleaned }, voice);
+    }
+  };
+}
