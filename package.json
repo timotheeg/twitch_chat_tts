@@ -15,8 +15,7 @@
   "license": "ISC",
   "dependencies": {
     "@google-cloud/text-to-speech": "5.0.0",
-    "@twurple/auth": "7.0.1",
-    "@twurple/chat": "7.0.1",
+    "@twurple/chat": "^8.2.0",
     "lodash": "4.17.21",
     "play-sound": "1.1.5",
     "yargs": "17.7.2"

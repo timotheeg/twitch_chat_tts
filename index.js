@@ -1,122 +1,171 @@
-import speak from './voiceover.js'
+import { readFile } from 'node:fs/promises';
+import { ChatClient } from '@twurple/chat';
+import speak from './voiceover.js';
 
-import config from './config.json' with { type: "json" };
+function isSpam(msg) {
+  if (/bigfollows\s*\.\s*com/i.test(msg)) return true;
 
-import { RefreshingAuthProvider } from '@twurple/auth';
-import { ChatClient } from '@twurple/chat'
+  return /become famous/i.test(msg) && /buy/i.test(msg);
+}
 
-function is_spam(msg) {
-  if (/bigfollows\s*.\s*com/i.test(msg)) return true;
+function normalizeChannel(channel) {
+  return (channel || '').replace(/^#/, '').toLowerCase();
+}
 
-  return (
-    /become famous/i.test(msg)
-    &&
-    /buy/i.test(msg)
-  );
+async function loadConfig() {
+  const configUrl = new URL('./config.json', import.meta.url);
+  try {
+    return JSON.parse(await readFile(configUrl, 'utf8'));
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(
+        'Missing config.json. Copy config.example.json to config.json and set twitch.channels.'
+      );
+    }
+    throw err;
+  }
 }
 
 async function twitch() {
-  const authProvider = new RefreshingAuthProvider(
-      {
-        clientId: config.twitch.client.id,
-        clientSecret: config.twitch.client.secret
-      }
-  );
+  const config = await loadConfig();
+  const channels = config.twitch?.channels;
 
-  const tokenData = {
-    accessToken: config.twitch.access.accessToken,
-    refreshToken: config.twitch.access.refreshToken,
-    expiresIn: 0,
-    obtainmentTimestamp: 0,
+  if (!Array.isArray(channels) || channels.length === 0) {
+    throw new Error('config.json must define a non-empty twitch.channels array.');
   }
 
-  authProvider.onRefresh(async (userId, newTokenData) => {
-    console.log('Token refresh', userId, newTokenData)
-    config.twitch.acces = newTokenData;
-    // config.save();
+  console.log('TWITCH: connecting anonymously to', channels);
+
+  const chatClient = new ChatClient({ channels });
+  const pendingCommunityGifts = new Map();
+
+  chatClient.onConnect(() => {
+    console.log('TWITCH: connected');
   });
 
-  await authProvider.addUserForToken(tokenData, ['chat']);
-
-  console.log('TWITCH: connecting to ', config.twitch.channels);
-
-  const chatClient = new ChatClient({ authProvider, channels: config.twitch.channels });
-
-  chatClient.onMessage((channel, user, message) => {
-    console.log('TWITCH', user, message);
-
-    // comes from sample client, but I might as well leave it for fun :)
-    if (message === '!ping') {
-      chatClient.say(channel, 'Pong!');
+  chatClient.onDisconnect((manually, reason) => {
+    if (!manually) {
+      console.warn('TWITCH: disconnected:', reason?.message || reason);
     }
-    else if (message === '!dice') {
-      const diceRoll = Math.floor(Math.random() * 6) + 1;
-      chatClient.say(channel, `@${user} rolled a ${diceRoll}`)
-    }
-
-    if (is_spam(message)) {
-      // Bot.ban(user, 'spam'); // TODO: find API to do that
-      return;
-    }
-
-    // compatibility format with previous version
-    const chatter = {
-      user:         user,
-      username:     user,
-      display_name: user,
-      message:      message || ''
-    }
-
-    speak(chatter);
   });
 
-  chatClient.onSub((channel, user) => {
-    const chatter = {
-      user:         'yobi9',
-      username:     'yobi9',
-      display_name: 'yobi9',
-      message:      `Thanks to ${user} for subscribing to the channel!`
-    };
+  chatClient.onJoinFailure((channel, reason) => {
+    console.warn(`TWITCH: failed to join ${channel}: ${reason}`);
+  });
 
-    speak(chatter);
+  chatClient.onMessage((channel, user, message, msg) => {
+    console.log('TWITCH', channel, user, message);
+
+    if (isSpam(message)) return;
+
+    speak({
+      user,
+      username: user,
+      display_name: msg?.userInfo?.displayName || user,
+      message: message || '',
+    });
+  });
+
+  chatClient.onAction((channel, user, message, msg) => {
+    console.log('TWITCH ACTION', channel, user, message);
+
+    if (isSpam(message)) return;
+
+    speak({
+      user,
+      username: user,
+      display_name: msg?.userInfo?.displayName || user,
+      message: message || '',
+    });
+  });
+
+  chatClient.onSub((channel, user, subInfo) => {
+    const ch = normalizeChannel(channel);
+    const subscriber = subInfo?.displayName || user;
+
+    speak({
+      user: ch,
+      username: ch,
+      display_name: ch,
+      message: `Thanks to ${subscriber} for subscribing to the channel!`,
+    });
   });
 
   chatClient.onResub((channel, user, subInfo) => {
-    const chatter = {
-      user:         'yobi9',
-      username:     'yobi9',
-      display_name: 'yobi9',
-      message:      `Thanks to ${user} for subscribing to the channel for a total of ${subInfo.months} months!`
-    };
+    const ch = normalizeChannel(channel);
+    const subscriber = subInfo?.displayName || user;
+    const months = subInfo?.months || 1;
+    const noun = months === 1 ? 'month' : 'months';
 
-    speak(chatter);
+    speak({
+      user: ch,
+      username: ch,
+      display_name: ch,
+      message: `Thanks to ${subscriber} for subscribing to the channel for a total of ${months} ${noun}!`,
+    });
+  });
+
+  chatClient.onCommunitySub((channel, _user, subInfo) => {
+    const ch = normalizeChannel(channel);
+    const gifterKey = `${ch}:${(subInfo?.gifter || 'anonymous').toLowerCase()}`;
+    const gifter = subInfo?.gifterDisplayName || 'An anonymous gifter';
+    const count = subInfo?.count || 1;
+    const noun = count === 1 ? 'sub' : 'subs';
+
+    // Suppress the per-recipient onSubGift events that immediately follow a gift bomb
+    pendingCommunityGifts.set(
+      gifterKey,
+      (pendingCommunityGifts.get(gifterKey) || 0) + count
+    );
+
+    speak({
+      user: ch,
+      username: ch,
+      display_name: ch,
+      message: `${gifter} gifted ${count} ${noun} to the community!`,
+    });
   });
 
   chatClient.onSubGift((channel, user, subInfo) => {
-    const chatter = {
-      user:         'yobi9',
-      username:     'yobi9',
-      display_name: 'yobi9',
-      message:      `Thanks to ${subInfo.gifter} for gifting a subscription to ${user}!`
-    };
+    const ch = normalizeChannel(channel);
+    const gifterKey = `${ch}:${(subInfo?.gifter || 'anonymous').toLowerCase()}`;
+    const remaining = pendingCommunityGifts.get(gifterKey) || 0;
 
-    speak(chatter);
+    if (remaining > 0) {
+      if (remaining === 1) {
+        pendingCommunityGifts.delete(gifterKey);
+      } else {
+        pendingCommunityGifts.set(gifterKey, remaining - 1);
+      }
+      return;
+    }
+
+    const gifter = subInfo?.gifterDisplayName || subInfo?.gifter || 'Someone';
+    const recipient = subInfo?.displayName || user;
+
+    speak({
+      user: ch,
+      username: ch,
+      display_name: ch,
+      message: `Thanks to ${gifter} for gifting a subscription to ${recipient}!`,
+    });
   });
 
-  chatClient.onRaid((channel, user, raidInfo) => {
-    const chatter = {
-      user:         'yobi9',
-      username:     'yobi9',
-      display_name: raidInfo.displayName,
-      message:      `Woohoo! ${raidInfo.displayName} is raiding with a party of ${raidInfo.viewerCount}. Thanks for the raid ${raidInfo.displayName}!`
-    };
+  chatClient.onRaid((channel, _user, raidInfo) => {
+    const ch = normalizeChannel(channel);
 
-    speak(chatter);
+    speak({
+      user: ch,
+      username: ch,
+      display_name: raidInfo.displayName,
+      message: `Woohoo! ${raidInfo.displayName} is raiding with a party of ${raidInfo.viewerCount}. Thanks for the raid ${raidInfo.displayName}!`,
+    });
   });
 
   await chatClient.connect();
-
-  console.log('TWITCH: chatClient connected');
 }
 
-twitch();
+twitch().catch(err => {
+  console.error(err.message || err);
+  process.exit(1);
+});
