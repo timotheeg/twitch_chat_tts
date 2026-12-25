@@ -2,7 +2,7 @@ import { writeFile, unlink } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import TTS from '@google-cloud/text-to-speech';
 import _ from 'lodash';
-import config from './config.json' assert { type: "json" };
+import config from './config.json' with { type: "json" };
 import playSound from 'play-sound';
 import { promisify } from 'util';
 

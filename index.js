@@ -1,6 +1,6 @@
 import speak from './voiceover.js'
 
-import config from './config.json' assert { type: "json" };
+import config from './config.json' with { type: "json" };
 
 import { RefreshingAuthProvider } from '@twurple/auth';
 import { ChatClient } from '@twurple/chat'

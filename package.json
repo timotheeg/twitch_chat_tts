@@ -4,8 +4,12 @@
   "description": "Simple program to get high quality google voices for twitch chats",
   "main": "index.js",
   "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "start": "node index.js",
+    "test": "node --test"
   },
   "author": "",
   "license": "ISC",
