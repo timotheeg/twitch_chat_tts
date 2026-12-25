@@ -1,55 +1,63 @@
-/**
- * Copyright 2018, Google, Inc.
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *    http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
-
-import yargs from 'yargs'
-import { hideBin } from 'yargs/helpers'
+import { parseArgs } from 'node:util';
 import TTS from '@google-cloud/text-to-speech';
 
-async function listVoices() {
-  // [START tts_list_voices]
+const HELP = `Usage: node listVoices.js [list-voices] [options]
 
+Options:
+  --lang <prefix>      Filter by language code prefix (e.g. en, en-GB)
+  --filter <text>      Filter by voice name substring (e.g. Neural2, Chirp3-HD)
+  --help               Show this help message
+
+Docs: https://cloud.google.com/text-to-speech/docs/voices`;
+
+async function listVoices({ lang, filter }) {
   const client = new TTS.TextToSpeechClient();
-
   const [result] = await client.listVoices({});
-  const voices = result.voices;
+  const langLower = lang?.toLowerCase();
+  const filterLower = filter?.toLowerCase();
 
-  console.log('Voices:');
-  voices.forEach(voice => {
-    console.log(`Name: ${voice.name}`);
-    console.log(`  SSML Voice Gender: ${voice.ssmlGender}`);
-    console.log(`  Natural Sample Rate Hertz: ${voice.naturalSampleRateHertz}`);
-    console.log(`  Supported languages:`);
-    voice.languageCodes.forEach(languageCode => {
-      console.log(`    ${languageCode}`);
-    });
+  const voices = (result.voices || []).filter(voice => {
+    if (
+      langLower &&
+      !(voice.languageCodes || []).some(code =>
+        code.toLowerCase().startsWith(langLower)
+      )
+    ) {
+      return false;
+    }
+    if (filterLower && !voice.name.toLowerCase().includes(filterLower)) {
+      return false;
+    }
+    return true;
   });
-  // [END tts_list_voices]
+
+  for (const voice of voices) {
+    console.log(
+      `${voice.name} (${voice.ssmlGender}, ${voice.naturalSampleRateHertz}Hz) [${(voice.languageCodes || []).join(', ')}]`
+    );
+  }
+  console.log(`\n${voices.length} voice(s) matched.`);
 }
 
 async function main() {
-  yargs(hideBin(process.argv)) // eslint-disable-line
-    .demand(1)
-    .command(`list-voices`, `List supported voices.`, {}, () => listVoices())
-    .example(`node $0 list-voices`)
-    .wrap(120)
-    .recommendCommands()
-    .epilogue(
-      `For more information, see https://cloud.google.com/text-to-speech/docs`
-    )
-    .help()
-    .strict().argv;
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      lang: { type: 'string' },
+      filter: { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  });
+
+  if (values.help || (positionals.length > 0 && positionals[0] !== 'list-voices')) {
+    console.log(HELP);
+    return;
+  }
+
+  await listVoices({ lang: values.lang, filter: values.filter });
 }
 
-main().catch(console.error);
+main().catch(err => {
+  console.error(err.message || err);
+  process.exit(1);
+});
